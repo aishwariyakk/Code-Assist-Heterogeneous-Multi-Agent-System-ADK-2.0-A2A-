@@ -7,92 +7,212 @@
 ## High-Level Design (HLD) Architecture
 
 ```mermaid
+%%{init: {'flowchart': {'curve': 'basis', 'nodeSpacing': 45, 'rankSpacing': 55}}}%%
 flowchart TB
-    %% User & Enterprise Entrypoint
-    User(["Platform / SRE Engineer"])
-    GE["Gemini Enterprise Web App\n(Google Identity SSO & Governance)"]
+    %% ==================== ENTRYPOINT ====================
+    User(["👩‍💻 Platform / SRE Engineer"])
+    GE{{"✨ Gemini Enterprise Web App
+    Google Identity SSO & Governance"}}
 
-    User -->|"HTTPS Chat + End-User Identity"| GE
-
-    %% Root Orchestrator on Vertex AI Agent Runtime
-    subgraph RootRuntime["Vertex AI Agent Runtime (Managed Reasoning Engine)"]
+    %% ==================== ROOT ORCHESTRATOR ====================
+    subgraph RootRuntime["🧠 Vertex AI Agent Runtime — Managed Reasoning Engine"]
         direction TB
-        RootCard["A2A Endpoint & Agent Card\n(/a2a/app/.well-known/agent-card.json)"]
-        
-        subgraph ADKWorkflow["code_assistant (ADK 2.0 Graph Workflow — gemini-3.5-flash)"]
+        RootCard(["🪪 Root A2A Endpoint & Agent Card
+        /a2a/app/.well-known/agent-card.json"])
+
+        subgraph ADKWorkflow["⚡ code_assistant — ADK 2.0 Graph Workflow (gemini-3.5-flash)"]
             direction TB
-            QE["1. query_extractor\n(Distills stack traces & artifacts)"]
-            MS["2e. manual_search_agent\n(Local LlmAgent Node)"]
-            Join["3. merge\n(JoinNode Synchronization Barrier)"]
-            Synth["4. code_assist_synthesizer\n(Prioritized, Source-Cited Answer)"]
+            QE[["🔍 1. query_extractor
+            Distills stack traces, errors & symbols"]]
+            MS[["📘 2e. manual_search_agent
+            In-Process ADK LlmAgent Node"]]
+            Join{{"🔀 3. merge (JoinNode)
+            5-Branch Synchronization Barrier"}}
+            Synth[["🎯 4. code_assist_synthesizer
+            Prioritized, Source-Cited Resolution"]]
         end
-        
-        RootCard --> QE
-        QE --> MS
-        MS --> Join
-        Join --> Synth
     end
 
-    GE -->|"ADK / A2A Stream\n(Forwards user_id)"| RootCard
+    %% ==================== SPECIALIST 2a: GITHUB ====================
+    subgraph GitHubRuntime["🧠 Vertex AI Agent Runtime"]
+        GHAgent[["🐙 2a. github_agent
+        ADK Agent + McpToolset"]]
+    end
+    GitHubMCP("🔌 Hosted GitHub MCP Server
+    api.githubcopilot.com/mcp")
 
-    %% Local Knowledge Integrations for Root Agent
-    subgraph GCPKnowledge["Managed Knowledge & Skill Services (GCP)"]
-        VAIS[("Vertex AI Search Datastore\n(code-manuals-datastore)")]
-        GCSManuals[("Cloud Storage\n(Internal Engineering Runbooks)")]
-        SkillReg["GCP Skill Registry\n(using-developer-knowledge-mcp)"]
-        DevKnowMCP["Google Developer Knowledge MCP\n(developerknowledge.googleapis.com)"]
+    %% ==================== SPECIALIST 2b: STACK EXCHANGE ====================
+    subgraph CloudRunSE["☁️ Cloud Run — Polyglot Serverless"]
+        SEAgent[["💬 2b. stackexchange_agent
+        LangGraph + a2a-sdk 1.x Starlette"]]
+    end
+    SEAPI("🌐 Stack Exchange REST API
+    StackAPI Questions & Answers")
+
+    %% ==================== SPECIALIST 2c: BIGQUERY GKE ====================
+    subgraph GKERuntime["☸️ GKE Autopilot — External LoadBalancer :8080"]
+        BQAgent[["🐞 2c. bq_agent
+        ADK Agent + Workload Identity"]]
+    end
+    subgraph GCPData["🗄️ Vertex AI & BigQuery Vector Search"]
+        Embed("🧬 Vertex AI Embeddings API
+        text-embedding-004 (768-dim)")
+        BQTable[("📊 BigQuery Vector Table
+        code_assist_bugs.known_bugs")]
     end
 
-    GCSManuals -.->|"Incremental Import"| VAIS
-    MS -->|"gRPC / REST Search\n(ADC: discoveryengine.viewer)"| VAIS
-    MS -->|"REST Skill Lookup\n(ADC: aiplatform.user)"| SkillReg
-    MS -->|"Streamable HTTP MCP\n(OAuth2 Bearer + Quota Header)"| DevKnowMCP
-
-    %% Specialist 1: GitHub Agent on Agent Runtime
-    subgraph GitHubRuntime["Vertex AI Agent Runtime"]
-        GHAgent["2a. github_agent\n(ADK Agent + McpToolset)"]
+    %% ==================== SPECIALIST 2d: SALESFORCE + MEMORY ====================
+    subgraph CloudRunSF["☁️ Cloud Run — Stateful Serverless"]
+        SFAgent[["🏢 2d. salesforce_agent
+        ADK Agent + PreloadMemoryTool"]]
     end
-    GitHubMCP["Hosted GitHub MCP Server\n(api.githubcopilot.com/mcp)"]
+    SFOrg("🔐 Salesforce Files Org
+    External Client App (2LO)")
+    MemBank[("🧠 Vertex AI Memory Bank
+    Per-User Cross-Session Memory")]
 
-    QE -->|"A2A JSON-RPC + ADK Ext\n(OAuth2 ADC Bearer: aiplatform.user)"| GHAgent
-    GHAgent -->|"Streamable HTTP MCP\n(Bearer: GITHUB_TOKEN, Read-Only Filter)"| GitHubMCP
-    GHAgent -.->|"after_agent_callback\n(state['github_findings'])"| Join
-
-    %% Specialist 2: Stack Exchange Agent on Cloud Run
-    subgraph CloudRunSE["Cloud Run (Public Service)"]
-        SEAgent["2b. stackexchange_agent\n(LangGraph + a2a-sdk 1.x Starlette)"]
+    %% ==================== LOCAL KNOWLEDGE & SKILLS (2e) ====================
+    subgraph GCPKnowledge["📚 Managed Enterprise RAG, Skills & Cloud Docs"]
+        GCSManuals[("🪣 Cloud Storage
+        Internal Engineering Runbooks")]
+        VAIS[("🔎 Vertex AI Search Datastore
+        code-manuals-datastore")]
+        SkillReg(["🧩 GCP Skill Registry
+        using-developer-knowledge-mcp"])
+        DevKnowMCP("🔌 Developer Knowledge MCP
+        developerknowledge.googleapis.com")
     end
-    SEAPI["Stack Exchange REST API\n(StackAPI)"]
 
-    QE -->|"Standard A2A JSON-RPC (v0.3 Compat)\n(HTTPS Public)"| SEAgent
+    %% ==================== DATA & PROTOCOL FLOWS ====================
+    %% [0-2] Ingress & Workflow Entry
+    User ==>|"HTTPS Chat + SSO Identity"| GE
+    GE ==>|"ADK / A2A Stream (user_id)"| RootCard
+    RootCard ==> QE
+
+    %% [3-7] 5-Way Parallel Fan-Out from query_extractor
+    QE -->|"A2A + ADK Ext (OAuth2 ADC)"| GHAgent
+    QE -->|"Standard A2A v0.3 JSON-RPC"| SEAgent
+    QE -->|"A2A + ADK Ext (HTTP :8080)"| BQAgent
+    QE -->|"A2A + ADK Ext (user_id Metadata)"| SFAgent
+    QE -->|"In-Process Graph Edge"| MS
+
+    %% [8-16] Tool, MCP, Vector & Memory Integrations
+    GHAgent -->|"Streamable HTTP MCP (Read-Only)"| GitHubMCP
     SEAgent -->|"HTTPS REST"| SEAPI
-    SEAgent -.->|"after_agent_callback\n(state['stackexchange_findings'])"| Join
+    BQAgent -->|"Workload Identity ADC"| Embed
+    BQAgent -->|"VECTOR_SEARCH (COSINE)"| BQTable
+    SFAgent -->|"2LO OAuth SOSL / REST"| SFOrg
+    SFAgent <-->|"Recall & Persist User Facts"| MemBank
+    GCSManuals -.->|"Incremental Sync"| VAIS
+    MS -->|"Discovery Engine Search"| VAIS
+    MS -->|"Dynamic Skill Lookup"| SkillReg
+    MS -->|"Streamable HTTP MCP"| DevKnowMCP
 
-    %% Specialist 3: Bug DB Agent on GKE
-    subgraph GKERuntime["GKE Autopilot Cluster (Public LoadBalancer :8080)"]
-        BQAgent["2c. bq_agent\n(ADK Agent + Workload Identity: bq-agent-app)"]
+    %% [18-24] 5-Way Parallel Fan-In, Synthesis & Response Stream
+    GHAgent -.->|"state['github_findings']"| Join
+    SEAgent -.->|"state['stackexchange_findings']"| Join
+    BQAgent -.->|"state['bug_findings']"| Join
+    SFAgent -.->|"state['salesforce_findings']"| Join
+    MS -.->|"state['manual_findings']"| Join
+    Join ==>|"All 5 Branches Complete"| Synth
+    Synth ==>|"Streamed Cited Diagnosis"| GE
+
+    %% ==================== NODE COLOR PALETTE ====================
+    classDef userPortal fill:#4f46e5,stroke:#312e81,stroke-width:2.5px,color:#ffffff,font-weight:bold
+    classDef rootNode fill:#1d4ed8,stroke:#1e3a8a,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef syncSynth fill:#d97706,stroke:#78350f,stroke-width:2.5px,color:#ffffff,font-weight:bold
+    classDef adkSpec fill:#059669,stroke:#064e3b,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef polyglotSpec fill:#ea580c,stroke:#7c2d12,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef gcpStore fill:#7c3aed,stroke:#4c1d95,stroke-width:2px,color:#ffffff
+    classDef mcpAndSaas fill:#0f766e,stroke:#134e4a,stroke-width:2px,color:#ffffff
+
+    class User,GE userPortal
+    class RootCard,QE,MS rootNode
+    class Join,Synth syncSynth
+    class GHAgent,BQAgent,SFAgent adkSpec
+    class SEAgent polyglotSpec
+    class GCSManuals,VAIS,SkillReg,Embed,BQTable,MemBank gcpStore
+    class GitHubMCP,SEAPI,SFOrg,DevKnowMCP mcpAndSaas
+
+    %% ==================== SUBGRAPH CONTAINER STYLING ====================
+    style RootRuntime fill:#dbeafe,stroke:#1d4ed8,stroke-width:2.5px,color:#1e3a8a
+    style ADKWorkflow fill:#eef2ff,stroke:#4338ca,stroke-width:2px,stroke-dasharray:6,color:#312e81
+    style GitHubRuntime fill:#d1fae5,stroke:#059669,stroke-width:2px,color:#064e3b
+    style CloudRunSE fill:#ffedd5,stroke:#ea580c,stroke-width:2px,color:#7c2d12
+    style GKERuntime fill:#cffafe,stroke:#0891b2,stroke-width:2px,color:#164e63
+    style CloudRunSF fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
+    style GCPData fill:#f3e8ff,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    style GCPKnowledge fill:#ede9fe,stroke:#6d28d9,stroke-width:2px,color:#4c1d95
+
+    %% ==================== COLOR-CODED PROTOCOL LINKS ====================
+    %% Ingress (Indigo)
+    linkStyle 0,1,2 stroke:#4f46e5,stroke-width:3px
+    %% 5-Way Parallel A2A & Local Fan-Out (Electric Blue)
+    linkStyle 3,4,5,6,7 stroke:#2563eb,stroke-width:2.5px
+    %% External MCP & SaaS Calls (Teal)
+    linkStyle 8,9,12,17 stroke:#0d9488,stroke-width:2px
+    %% GCP Vector Search, Enterprise RAG, Skills & Memory Bank (Violet)
+    linkStyle 10,11,13,14,15,16 stroke:#7c3aed,stroke-width:2px
+    %% Session State Fan-In, Synthesis & Response Stream (Amber Gold)
+    linkStyle 18,19,20,21,22 stroke:#d97706,stroke-width:2px
+    linkStyle 23,24 stroke:#b45309,stroke-width:3.5px
+```
+
+> **Legend — Visual Color Key**
+> - 🟣 **Indigo (`User` & `Gemini Enterprise`)**: SSO-authenticated user ingress & identity propagation (`user_id`).
+> - 🔵 **Royal Blue (`Root Workflow` & Fan-Out Edges)**: ADK 2.0 declarative `Workflow` orchestration & 5-way parallel A2A dispatch.
+> - 🟢 **Emerald (`ADK Specialists`)** vs. 🟠 **Coral Orange (`LangGraph Specialist`)**: Framework-agnostic A2A specialists running across Vertex AI Agent Runtime, GKE Autopilot, and Cloud Run.
+> - 🟣 **Violet (`GCP Data, RAG & Memory`)** & 🩵 **Teal (`MCP & SaaS APIs`)**: Managed BigQuery `VECTOR_SEARCH`, Vertex AI Search, Skill Registry, Memory Bank, Streamable HTTP MCP servers, and REST/SOSL backends.
+> - 🟡 **Amber Gold (`JoinNode` & `Synthesizer`)**: `after_agent_callback` session-state fan-in barrier and final grounded synthesis.
+
+### Parallel Request Lifecycle (Fan-Out / Fan-In Sequence)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Eng as 👩‍💻 Engineer
+    participant GE as ✨ Gemini Enterprise
+    participant QE as 🔍 query_extractor
+    participant GH as 🐙 github_agent (Agent Runtime)
+    participant SE as 💬 stackexchange_agent (Cloud Run)
+    participant BQ as 🐞 bq_agent (GKE)
+    participant SF as 🏢 salesforce_agent (Cloud Run)
+    participant MS as 📘 manual_search_agent (Local)
+    participant Join as 🔀 JoinNode + 🎯 Synthesizer
+
+    rect rgba(79, 70, 229, 0.14)
+        Note over Eng,QE: Phase 1 — Identity-Aware Ingress & Stack-Trace Distillation
+        Eng->>GE: Paste production error / stack trace
+        GE->>QE: Stream request + authenticated user_id
+        QE->>QE: Extract clean search query & error symbols
     end
-    subgraph GCPData["Vertex AI & BigQuery (us-central1)"]
-        Embed["Vertex AI Embeddings API\n(text-embedding-004, 768-dim)"]
-        BQTable[("BigQuery Table\n(code_assist_bugs.known_bugs)")]
+
+    rect rgba(16, 185, 129, 0.14)
+        Note over QE,MS: Phase 2 — Concurrent 5-Branch Heterogeneous Research
+        par Branch 2a: GitHub Issues & PRs
+            QE->>GH: A2A JSON-RPC (OAuth2 ADC Bearer)
+            GH-->>Join: state["github_findings"] (MCP Search)
+        and Branch 2b: Community Q&A (LangGraph)
+            QE->>SE: Standard A2A v0.3 JSON-RPC
+            SE-->>Join: state["stackexchange_findings"] (StackAPI)
+        and Branch 2c: Historical Bug Vector DB
+            QE->>BQ: A2A JSON-RPC (GKE LoadBalancer :8080)
+            BQ-->>Join: state["bug_findings"] (BigQuery VECTOR_SEARCH)
+        and Branch 2d: Architecture Docs + User Memory
+            QE->>SF: A2A JSON-RPC + metadata.user_id
+            SF-->>Join: state["salesforce_findings"] (2LO SOSL + Memory Bank)
+        and Branch 2e: Runbooks & Google Cloud Docs
+            QE->>MS: In-process ADK Graph Edge
+            MS-->>Join: state["manual_findings"] (Vertex AI Search + Skill + MCP)
+        end
     end
 
-    QE -->|"A2A JSON-RPC + ADK Ext\n(HTTP External LoadBalancer)"| BQAgent
-    BQAgent -->|"gRPC / REST Embed\n(Workload Identity ADC)"| Embed
-    BQAgent -->|"BigQuery SQL API\n(VECTOR_SEARCH COSINE)"| BQTable
-    BQAgent -.->|"after_agent_callback\n(state['bug_findings'])"| Join
-
-    %% Specialist 4: Salesforce Agent on Cloud Run + Memory Bank
-    subgraph CloudRunSF["Cloud Run (Public Service)"]
-        SFAgent["2d. salesforce_agent\n(ADK Agent + PreloadMemoryTool)"]
+    rect rgba(245, 158, 11, 0.16)
+        Note over Join,Eng: Phase 3 — Barrier Synchronization & Grounded Resolution
+        Join->>Join: Wait for all 5 specialists & synthesize prioritized answer
+        Join-->>GE: Stream root-cause analysis with source citations
+        GE-->>Eng: Render actionable fix personalized to user context
     end
-    SFOrg["Salesforce Files Org\n(External Client App)"]
-    MemBank[("Vertex AI Memory Bank\n(Scoped per End-User ID)")]
-
-    QE -->|"A2A JSON-RPC + ADK Ext\n(Metadata: {'user_id': ctx.user_id})"| SFAgent
-    SFAgent -->|"HTTPS REST / SOSL\n(2-Legged OAuth Client Credentials)"| SFOrg
-    SFAgent <-->|"Read: PreloadMemoryTool\nWrite: add_session_to_memory()"| MemBank
-    SFAgent -.->|"after_agent_callback\n(state['salesforce_findings'])"| Join
 ```
 
 ### Cross-Runtime A2A Protocol & Security Matrix
