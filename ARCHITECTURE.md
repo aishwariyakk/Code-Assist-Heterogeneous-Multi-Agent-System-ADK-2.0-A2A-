@@ -2,7 +2,7 @@
 
 > Back to **[README.md](./README.md)** for the executive summary and high level diagrams.
 
-This document covers the internal component topology, parallel request sequence, GCP prerequisites, deployment commands, key Python snippets, verification checks, and troubleshooting steps for **Code Assist**.
+This guide covers the component topology, A2A protocol design choices, external platform setup, Google Cloud prerequisites, all 8 build phases, key Python snippets, verification commands, and troubleshooting steps for **Code Assist**.
 
 ---
 
@@ -219,6 +219,18 @@ sequenceDiagram
     end
 ```
 
+### A2A Protocol Design Choices
+
+Every specialist is treated simply as an Agent Card at a URL, while five protocol dimensions govern how callers and servers connect:
+
+| Dimension | What It Means | How Code Assist Uses It |
+| :--- | :--- | :--- |
+| **Agent Card** | JSON metadata at `/.well-known/agent-card.json` or `/a2a/app/.well-known/agent-card.json` listing skills and endpoints | Published by every remote specialist |
+| **Transport** | `JSON-RPC` messages over HTTP | Used across all remote calls |
+| **Standard vs ADK Extension** | ADK callers can opt into `use_legacy=False` for richer ADK event streaming when calling another ADK agent | Enabled for `github_agent`, `salesforce_agent`, and `bug_db_agent`; omitted for `stackexchange_agent` |
+| **SDK Version (`1.x` vs `0.3`)** | `a2a-sdk` 1.x changed its card layout while ADK's client parser expects `0.3` | `stackexchange_agent` runs `a2a-sdk` 1.x and advertises both `1.0` and `0.3` interfaces |
+| **Serving Style** | Custom `a2a-sdk` ASGI app vs scaffolded `agents-cli` ADK server | `stackexchange_agent` serves itself via Starlette; the other specialists use `agents-cli` |
+
 ---
 
 ## Prerequisites
@@ -227,8 +239,8 @@ sequenceDiagram
 - **Google Cloud SDK (`gcloud`)** signed in to a project with billing enabled
 - **Python 3.11+** and **[`uv`](https://docs.astral.sh/uv/)** for Python package and tool management
 - **`google-agents-cli`** (`uv tool install google-agents-cli`)
-- **Terraform >= 1.5** (used when deploying `bq-agent` to GKE Autopilot)
-- **`kubectl`** and `gke-gcloud-auth-plugin` (optional, for checking GKE pods and services)
+- **Terraform >= 1.5** (provisions the GKE Autopilot cluster and resources for `bq-agent`)
+- **`kubectl`** and `gke-gcloud-auth-plugin` (optional, for inspecting GKE workloads)
 
 ### 2. Google Cloud APIs
 Enable these APIs in `<YOUR_PROJECT_ID>`:
@@ -245,17 +257,33 @@ Enable these APIs in `<YOUR_PROJECT_ID>`:
   - `roles/aiplatform.user` (calls remote Reasoning Engines and reads from GCP Skill Registry)
   - `roles/discoveryengine.viewer` (searches `code-manuals-datastore` in Vertex AI Search)
 - **GKE Workload Identity Service Account (`bq-agent-app@<YOUR_PROJECT_ID>.iam.gserviceaccount.com`):**
+  - `roles/iam.workloadIdentityUser` (bound to the Kubernetes service account in GKE)
   - `roles/bigquery.jobUser` and `roles/bigquery.dataViewer` (executes `VECTOR_SEARCH` queries)
   - `roles/aiplatform.user` (generates `text-embedding-004` query embeddings and calls Gemini)
 
-### 4. Environment Variables
+### 4. External Platform Accounts and Credentials
+1. **GitHub Classic Personal Access Token:**
+   - Generate a classic PAT under **GitHub > Settings > Developer settings > Personal access tokens (Tokens classic)** with `repo` and `read:org` scopes (`<GITHUB_TOKEN>`). Because `github-agent` filters tools to read operations only, read scopes are sufficient.
+2. **Salesforce Developer Edition Org and External Client App:**
+   - Sign up for a free **Salesforce Developer Edition** org and upload your organization's `.pdf`, `.docx`, or `.md` ADR and policy documents in **App Launcher > Files** (Salesforce indexes uploaded files in the background over a few minutes).
+   - In **Setup > App Manager**, choose **New External Client App**:
+     - Enable OAuth with Callback URL `https://login.salesforce.com/services/oauth2/callback`.
+     - Add scopes **Manage user data via APIs (`api`)** and **Perform requests at any time (`refresh_token, offline_access`)**.
+     - Check **Enable Client Credentials Flow** and create the app.
+   - In **Setup > External Client App Manager**, open **Edit Policies** for the app:
+     - Under **OAuth Policies**, check **Enable Client Credentials Flow** and set **Run As User** to your Salesforce username.
+     - Set **IP Relaxation** to **Relax IP restrictions** so Cloud Run egress IPs are not blocked, then save.
+   - Open the app's **Settings > OAuth Settings** tab and click **Consumer Key and Secret** to copy `<SALESFORCE_CLIENT_ID>` and `<SALESFORCE_CLIENT_SECRET>`.
+   - In **Setup > My Domain**, copy the hostname from **Current My Domain URL** (for example `<YOUR_DOMAIN>.develop.my.salesforce.com`, without `https://` or trailing text) as `<SALESFORCE_DOMAIN>`.
+
+### 5. Environment Variables Summary
 | Variable | Used By | Purpose |
 | :--- | :--- | :--- |
 | `GOOGLE_CLOUD_PROJECT` | All Agents | Your Google Cloud Project ID (`<YOUR_PROJECT_ID>`) |
 | `GOOGLE_CLOUD_LOCATION` | ADK Agents | Vertex AI Gemini location (`global`) |
 | `MODEL` | ADK Agents | Gemini model name (`gemini-3.5-flash`) |
-| `GITHUB_PERSONAL_ACCESS_TOKEN` | `github-agent` | Classic GitHub PAT (`<GITHUB_TOKEN>`) with `repo` and `read:org` read permissions |
-| `SALESFORCE_DOMAIN` | `salesforce-agent` | Salesforce My Domain hostname (for example `<YOUR_DOMAIN>.develop.my.salesforce.com`, without `https://`) |
+| `GITHUB_PERSONAL_ACCESS_TOKEN` | `github-agent` | Classic GitHub PAT (`<GITHUB_TOKEN>`) with `repo` and `read:org` scopes |
+| `SALESFORCE_DOMAIN` | `salesforce-agent` | Salesforce My Domain hostname (`<YOUR_DOMAIN>.develop.my.salesforce.com`) |
 | `SALESFORCE_CLIENT_ID` | `salesforce-agent` | Salesforce External Client App Consumer Key (`<SALESFORCE_CLIENT_ID>`) |
 | `SALESFORCE_CLIENT_SECRET` | `salesforce-agent` | Salesforce External Client App Consumer Secret (`<SALESFORCE_CLIENT_SECRET>`) |
 | `MEMORY_BANK_ID` | `salesforce-agent` | Vertex AI Memory Bank ID (`<MEMORY_BANK_ID>`) |
@@ -267,7 +295,7 @@ Enable these APIs in `<YOUR_PROJECT_ID>`:
 
 ### Phase 1: Set Up the Environment and Vertex AI Search
 
-Start by logging in with `gcloud`, setting up Application Default Credentials (ADC), installing `agents-cli`, and creating the **Vertex AI Search** datastore (`code-manuals-datastore`) for internal engineering manuals stored in Cloud Storage.
+Sign in with both `gcloud` and Application Default Credentials (ADC). `gcloud auth login` authenticates the CLI, while Python SDKs used by `agents-cli` require ADC. Next, install `agents-cli` and create the **Vertex AI Search** datastore (`code-manuals-datastore`) backed by engineering runbooks in Cloud Storage.
 
 ```bash
 export PROJECT_ID="<YOUR_PROJECT_ID>"
@@ -283,7 +311,7 @@ uv tool install google-agents-cli
 agents-cli info
 ```
 
-Create `code-manuals-datastore` and start importing the markdown runbooks from your GCS bucket:
+Create `code-manuals-datastore` and trigger an incremental import from your Cloud Storage bucket:
 
 ```bash
 # 1. Create the Vertex AI Search datastore
@@ -313,13 +341,13 @@ curl -X POST \
   }'
 ```
 
-**What to check:** The second `curl` response should return a JSON object with an `operations/...` name and no `403` or `404` error. If the new datastore takes a few seconds to register, wait 10 seconds and run the import command again.
+**What to check:** The import call returns a JSON payload with an `operations/...` resource name. Because the datastore initializes in the background, if the import returns `403 PERMISSION_DENIED` right away, wait 10 seconds and run the import command once more.
 
 ---
 
 ### Phase 2: Deploy the GitHub Specialist to Vertex AI Agent Runtime
 
-`github-agent` is an ADK agent that connects to GitHub's hosted MCP server (`https://api.githubcopilot.com/mcp/`) through `McpToolset`. Passing `tool_filter` keeps the agent focused on safe search and read operations rather than exposing write tools to the model.
+`github-agent` is an ADK agent that connects to GitHub's hosted MCP server (`https://api.githubcopilot.com/mcp/`) through `McpToolset`. Passing `tool_filter` narrows exposed tools to read operations only, improving safety, latency, and tool selection accuracy. Because `is_a2a: true` is set in `agents-cli-manifest.yaml`, Agent Runtime serves the A2A Agent Card and `JSON-RPC` endpoint automatically.
 
 #### Core Code (`github-agent/app/agent.py`)
 ```python
@@ -357,7 +385,7 @@ root_agent = Agent(
 
 #### Configure and Deploy
 ```bash
-cd github-agent
+cd ~/agents/github-agent
 
 cat << EOF > .env
 GOOGLE_CLOUD_PROJECT=<YOUR_PROJECT_ID>
@@ -376,13 +404,16 @@ agents-cli deploy --status
 ```
 
 #### Verify It Works
+Save the printed Agent Card URL to `~/.bashrc` and test both the card and live query execution (passing `--url` tests the deployed Reasoning Engine rather than local code):
+
 ```bash
 export GITHUB_AGENT_URL="<GITHUB_AGENT_CARD_URL>"
+echo "export GITHUB_AGENT_URL='${GITHUB_AGENT_URL}'" >> ~/.bashrc
 
 # 1. Fetch the A2A Agent Card using an OAuth bearer token
 curl -sS -H "Authorization: Bearer $(gcloud auth print-access-token)" "${GITHUB_AGENT_URL}" | python3 -m json.tool
 
-# 2. Send a test prompt to the deployed Reasoning Engine
+# 2. Derive the Reasoning Engine URL and run a live query
 export GITHUB_ENGINE_URL=$(echo "${GITHUB_AGENT_URL}" | sed -E 's#/reasoningEngines/v1/#/v1/#; s#/api/.*##')
 agents-cli run --url "${GITHUB_ENGINE_URL}" --mode adk "Find the google/adk-python repository"
 ```
@@ -391,9 +422,9 @@ agents-cli run --url "${GITHUB_ENGINE_URL}" --mode adk "Find the google/adk-pyth
 
 ### Phase 3: Deploy the LangGraph Stack Exchange Agent to Cloud Run
 
-To show that A2A works across different agent frameworks, `stackexchange-agent` is written in **LangGraph** rather than ADK. It runs a straightforward `StateGraph` that queries the Stack Exchange API directly without calling an LLM, wrapped in a Starlette server using `a2a-sdk` 1.x.
+To demonstrate that any framework can join an A2A system without being rewritten in ADK, `stackexchange-agent` uses a **LangGraph** `StateGraph` that runs a Stack Exchange API search directly without an LLM, wrapped in a Starlette server built on `a2a-sdk` 1.x.
 
-One practical detail matters here: ADK's `RemoteA2aAgent` currently expects the A2A `0.3` card layout, while `a2a-sdk` 1.x defaults to `1.0`. Advertising both `1.0` and `0.3` in `supported_interfaces` and turning on `enable_v0_3_compat=True` lets callers on either version talk to the service cleanly.
+Because ADK's `RemoteA2aAgent` currently uses an A2A `0.3` client parser while `a2a-sdk` 1.x defaults to the `1.0` schema, the server advertises both `1.0` and `0.3` in `supported_interfaces` and enables `enable_v0_3_compat=True`.
 
 #### Core Code (`stackexchange-agent/app/agent.py` and `app/server.py`)
 ```python
@@ -431,7 +462,7 @@ jsonrpc_routes = create_jsonrpc_routes(
 
 #### Build and Deploy to Cloud Run
 ```bash
-cd ../stackexchange-agent
+cd ~/agents/stackexchange-agent
 
 # Build the container image with Cloud Build
 gcloud builds submit --tag "${REGION}-docker.pkg.dev/${PROJECT_ID}/agents/stackexchange-agent:latest"
@@ -443,7 +474,7 @@ gcloud run deploy stackexchange-agent \
   --allow-unauthenticated \
   --port 8080
 
-# Set PUBLIC_URL so the Agent Card points callers to the external HTTPS URL
+# Set PUBLIC_URL so the Agent Card advertises the external HTTPS URL
 export SE_URL=$(gcloud run services describe stackexchange-agent --region "${REGION}" --format='value(status.url)')
 gcloud run services update stackexchange-agent --region "${REGION}" --set-env-vars "PUBLIC_URL=${SE_URL}"
 ```
@@ -451,15 +482,27 @@ gcloud run services update stackexchange-agent --region "${REGION}" --set-env-va
 #### Verify It Works
 ```bash
 export STACKEXCHANGE_AGENT_URL="${SE_URL}/.well-known/agent-card.json"
+echo "export STACKEXCHANGE_AGENT_URL='${STACKEXCHANGE_AGENT_URL}'" >> ~/.bashrc
+
 curl -sS "${STACKEXCHANGE_AGENT_URL}" | python3 -m json.tool
 ```
 Check that the JSON output lists the `search_stackexchange` skill, includes the `0.3` fields (`url` and `preferredTransport`), and shows both `1.0` and `0.3` under `supportedInterfaces`.
 
 ---
 
-### Phase 4: Deploy the BigQuery Bug Search Agent to GKE Autopilot
+### Phase 4: Generate and Deploy the BigQuery Bug Search Agent on GKE Autopilot
 
-`bq-agent` searches past production bug reports stored in BigQuery (`code_assist_bugs.known_bugs` in `us-central1`). Each incoming question is embedded with `text-embedding-004` (768 dimensions) so it matches the `description_embedding` column already stored in the table, and BigQuery `VECTOR_SEARCH` finds the closest past incidents by cosine distance.
+`bq-agent` is generated from a structured specification using the Antigravity coding agent (`agy`) equipped with `agents-cli` skills, and deployed onto **GKE Autopilot**. It runs semantic search over a BigQuery table (`code_assist_bugs.known_bugs` in `us-central1`) with the following schema:
+
+| Column | Type | Notes |
+| :--- | :--- | :--- |
+| `bug_id` | `STRING` | Stable incident ID cited in responses (for example `BUG-1001`) |
+| `title` | `STRING` | Short incident title |
+| `description` | `STRING` | Problem statement that was embedded |
+| `resolution` | `STRING` | Concrete engineering fix |
+| `description_embedding` | `ARRAY<FLOAT64>` | 768 dimensional vector generated with `text-embedding-004` |
+
+Incoming queries must be embedded with the same `text-embedding-004` model (768 dimensions) in `us-central1` so query vectors live in the same vector space as stored rows.
 
 #### Core Code (`bq-agent/app/tools.py`)
 ```python
@@ -488,16 +531,22 @@ job_config = bigquery.QueryJobConfig(
 )
 ```
 
-#### Provision GKE Autopilot and Deploy
+#### Install Tooling, Provision GKE Autopilot, and Deploy
 ```bash
-# Install agents-cli skills and check Terraform
+# 1. Install agents-cli coding assistant skills
 agents-cli setup --agent all
+
+# 2. Install Terraform if not already present
+wget -O - https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(grep -oP '(?<=UBUNTU_CODENAME=).*' /etc/os-release || lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+sudo apt update && sudo apt install -y terraform
 terraform -version
 
-cd ../bq-agent
+# 3. Deploy bq-agent to GKE Autopilot (provisions cluster and external LoadBalancer)
+cd ~/agents/bq-agent
 agents-cli deploy --project "${PROJECT_ID}" --no-confirm-project
 
-# Grant BigQuery permissions to the GKE Workload Identity service account
+# 4. Grant BigQuery permissions to the GKE Workload Identity service account
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --member="serviceAccount:bq-agent-app@${PROJECT_ID}.iam.gserviceaccount.com" \
   --role="roles/bigquery.jobUser"
@@ -510,22 +559,24 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 #### Verify It Works
 ```bash
 export BQ_AGENT_URL="http://<EXTERNAL_IP>:8080/a2a/app/.well-known/agent-card.json"
+echo "export BQ_AGENT_URL='${BQ_AGENT_URL}'" >> ~/.bashrc
 curl -sS "${BQ_AGENT_URL}" | python3 -m json.tool
 
-BQ_BASE_URL="http://<EXTERNAL_IP>:8080"
+cd ~/agents/bq-agent
+BQ_BASE_URL=$(echo "${BQ_AGENT_URL}" | sed -E 's#(://[^/]+).*#\1#')
 agents-cli run --url "${BQ_BASE_URL}" --mode a2a "Have we seen a memory leak in a background worker before?"
 ```
-You should get back a specific `BUG-XXXX` record from BigQuery along with how that bug was resolved.
+Confirm the agent returns a matching `BUG-XXXX` record from BigQuery with its resolution, and never invents incidents when nothing matches.
 
 ---
 
-### Phase 5: Wire Everything Together in an ADK 2.0 Workflow
+### Phase 5: Orchestrate All Specialists in an ADK 2.0 Graph Workflow
 
 The root `code-assistant` project coordinates all five research branches in parallel using ADK 2.0's `Workflow` and `JoinNode`:
 
-1. **`capture_response_to_state` (`app/callbacks.py`):** Unlike local `LlmAgent` nodes, `RemoteA2aAgent` does not have an `output_key` parameter. Attaching an `after_agent_callback` grabs each remote agent's text reply from the session events and saves it into `callback_context.state[state_key]` for the synthesizer to read.
-2. **`GoogleADCAuth` (`app/auth.py`):** Custom `httpx.Auth` class that attaches and refreshes Google OAuth2 bearer tokens from Application Default Credentials. Locally it uses your developer login; on Agent Runtime it automatically uses the Reasoning Engine service account.
-3. **`Workflow` and `JoinNode` (`app/agent.py`):** Sends the incoming prompt to `query_extractor`, dispatches all five branches concurrently, waits at `merge = JoinNode(name="merge")` until every branch has finished, and then runs `code_assist_synthesizer`.
+1. **`capture_response_to_state` (`app/callbacks.py`):** `RemoteA2aAgent` emits session content events rather than setting an `LlmAgent` `output_key`. An `after_agent_callback` extracts each remote specialist's final text reply and saves it into `callback_context.state[state_key]`.
+2. **`GoogleADCAuth` (`app/auth.py`):** Custom `httpx.Auth` handler that calls `self._creds.before_request(...)` to attach and refresh Google OAuth2 bearer tokens from Application Default Credentials (using your personal login locally and the Reasoning Engine service account when deployed).
+3. **Specialist Nodes and `Workflow` (`app/agent.py`):** Wires ADK specialists with `RemoteA2aAgent(..., use_legacy=False)` and the LangGraph Stack Exchange service with `CleanQueryRemoteA2aAgent` (standard `0.3` mode), fans out from `query_extractor` to all five branches, synchronizes at `merge = JoinNode(name="merge")`, and passes the collected state into `code_assist_synthesizer`.
 
 #### Core Code (`code-assistant/app/callbacks.py`, `app/auth.py`, `app/agent.py`)
 ```python
@@ -561,6 +612,39 @@ class GoogleADCAuth(httpx.Auth):
 
 ```python
 # code-assistant/app/agent.py
+github_agent = RemoteA2aAgent(
+    name="github_agent",
+    description="Searches GitHub repositories, issues, and pull requests for matching errors and fixes.",
+    agent_card=GITHUB_AGENT_URL,
+    httpx_client=google_authed_client(),
+    use_legacy=False,
+    after_agent_callback=capture_response_to_state("github_findings"),
+)
+
+stackexchange_agent = CleanQueryRemoteA2aAgent(
+    name="stackexchange_agent",
+    description="Searches Stack Exchange for programming questions, errors, and community solutions.",
+    agent_card=STACKEXCHANGE_AGENT_URL,
+    after_agent_callback=capture_response_to_state("stackexchange_findings"),
+)
+
+salesforce_agent = RemoteA2aAgent(
+    name="salesforce_agent",
+    description="Searches other teams' architecture decision records (ADRs) and org-wide engineering policies in the Salesforce document library.",
+    agent_card=SALESFORCE_AGENT_URL,
+    use_legacy=False,
+    a2a_request_meta_provider=user_id_meta_provider,
+    after_agent_callback=capture_response_to_state("salesforce_findings"),
+)
+
+bug_db_agent = RemoteA2aAgent(
+    name="bug_db_agent",
+    description="Searches the internal bug database in BigQuery.",
+    agent_card=BQ_AGENT_URL,
+    use_legacy=False,
+    after_agent_callback=capture_response_to_state("bug_findings"),
+)
+
 root_agent = Workflow(
     name="code_assist_agent",
     description=(
@@ -580,9 +664,9 @@ root_agent = Workflow(
 )
 ```
 
-#### Publish the Developer Knowledge Skill and Test Locally
+#### Configure `.env`, Publish the Developer Knowledge Skill, and Test Locally
 ```bash
-cd ../code-assistant
+cd ~/agents/code-assistant
 
 cat << EOF > .env
 GOOGLE_CLOUD_PROJECT=<YOUR_PROJECT_ID>
@@ -598,28 +682,39 @@ SALESFORCE_AGENT_URL=added-in-phase-7
 BQ_AGENT_URL=${BQ_AGENT_URL}
 EOF
 
-# Upload the Developer Knowledge MCP skill into GCP Skill Registry
+# Confirm none of the specialist URLs are empty
+blank=$(grep -E '^(GITHUB_AGENT_URL|STACKEXCHANGE_AGENT_URL|BQ_AGENT_URL)=$' .env)
+if [ -n "${blank}" ]; then
+  echo "Missing specialist URLs:"
+  echo "${blank}"
+else
+  echo "All specialist URLs are set."
+fi
+
+# Publish app/skills/using-developer-knowledge-mcp/SKILL.md to GCP Skill Registry
 uv run python scripts/publish_skill.py \
   --project "${PROJECT_ID}" \
   --location us-central1
 
-# Install dependencies and open the local ADK Playground
+# Install dependencies and launch the local ADK Playground
 agents-cli install
 agents-cli playground
 ```
 
-**What to check:** In the Playground UI, ask *"Our FastAPI service throws a 500 on startup after a dependency bump. What's the fix?"* Watch all parallel nodes run, pause at `merge`, and pass their findings to `code_assist_synthesizer`, which returns one combined answer citing the Bug Database, Engineering Handbook, GitHub, and Stack Exchange.
+**What to check in the Playground:**
+1. Ask *"Our FastAPI service throws a 500 on startup after a dependency bump. What's the fix?"* Confirm all parallel nodes run, pause at `merge`, and produce a combined answer citing the Bug Database, Engineering Handbook, GitHub, and Stack Exchange.
+2. Ask a Google Cloud question such as *"Cloud Run deployment fails: the container failed to start and listen on the PORT"* and expand `manual_search_agent` in the execution trace to see it run `search_skills`, then `load_skill` (`using-developer-knowledge-mcp`), then the Developer Knowledge MCP tools to cite official Google docs.
 
 ---
 
-### Phase 6: Deploy the Root Agent and Publish to Gemini Enterprise
+### Phase 6: Deploy the Root Agent and Register in Gemini Enterprise
 
-Once the workflow runs cleanly on your machine, deploy `code-assistant` to Vertex AI Agent Runtime, grant its runtime service account permission to call `github-agent` and Vertex AI Search, and register the agent in **Gemini Enterprise**.
+Deploy `code-assistant` to Vertex AI Agent Runtime, grant its runtime service account IAM access to invoke `github-agent` and query Vertex AI Search, and publish it to **Gemini Enterprise**.
 
 ```bash
 cd ~/agents/code-assistant
 
-# Remove local .venv first so external Python symlinks do not break packaging
+# Remove local .venv first so external Python symlinks do not break source archiving
 rm -rf .venv
 
 agents-cli deploy --project "${PROJECT_ID}" --no-confirm-project --no-wait \
@@ -634,21 +729,26 @@ gcloud beta services identity create --service=aiplatform.googleapis.com --proje
 
 export PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')
 
-# Needed to call github-agent on Agent Runtime and read from Skill Registry
+# Needed to invoke github-agent on Agent Runtime and load skills from Skill Registry
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-aiplatform-re.iam.gserviceaccount.com" \
   --role="roles/aiplatform.user"
 
-# Needed to search code-manuals-datastore in Vertex AI Search
+# Needed to query code-manuals-datastore in Vertex AI Search
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-aiplatform-re.iam.gserviceaccount.com" \
   --role="roles/discoveryengine.viewer"
 ```
 
-#### Register in Gemini Enterprise
-1. Open **Gemini Enterprise** in the Google Cloud Console and create a `global` app with the ID `enterprise-app`.
-2. Go to **Settings > Authentication** and enable **Google Identity** for the `global` location.
-3. Publish the deployed Reasoning Engine to your Gemini Enterprise app:
+#### Verify in Agent Platform Console
+1. In the Google Cloud Console, go to **Agent Platform > Agents > Scale > Deployments**, open `code-assistant`, and run *"A CloudSQL connection fails with too many connections under load. What's the fix?"* in the **Playground** tab.
+2. Open **Agent Platform > Govern > Agent Registry** and confirm `code-assistant` is listed.
+
+#### Create the Gemini Enterprise App and Publish
+Create the Gemini Enterprise app in the Cloud Console UI rather than via the API so the backend completes initial provisioning and quota allocation:
+1. Open **Gemini Enterprise** in the Google Cloud Console, click **Create app**, set both the name and App ID to `enterprise-app`, choose location `global`, and click **Create** (if the console appends a suffix to the App ID, use that exact ID in the publish command below).
+2. Under **Settings > Authentication**, edit the `global` location, select **Google Identity**, and click **Save**.
+3. Publish the deployed Reasoning Engine from `~/agents/code-assistant` (where `agents-cli` reads `deployment_metadata.json` automatically):
 
 ```bash
 cd ~/agents/code-assistant
@@ -658,13 +758,14 @@ agents-cli publish gemini-enterprise \
   --description "Researches a production error across a bug database, the engineering handbook, Salesforce, GitHub, and Stack Exchange, and returns one cited fix."
 ```
 
-**What to check:** Grant your user the **Agent User** role in Gemini Enterprise, open the web app URL, and ask *"A CloudSQL connection fails with 'too many connections' under load. Have we hit this incident before, what does the engineering handbook recommend, and what are the known fixes?"* Confirm the chat response cites findings from multiple sources.
+4. In the Gemini Enterprise console, open `enterprise-app` > **Agents** > **Code Assist** > **User permissions**, add your user (or **All users**) with the **Agent User** role, and save.
+5. Open the web app link on the **Integration** tab, select **Code Assist**, and ask: *"A CloudSQL connection fails with 'too many connections' under load. Have we hit this incident before, what does the engineering handbook recommend, and what are the known fixes?"*
 
 ---
 
-### Phase 7: Add the Salesforce Specialist Agent on Cloud Run
+### Phase 7: Extend the Running System with the Salesforce Specialist (Cloud Run)
 
-`salesforce-agent` searches architecture decision records (ADRs) and policy files stored in **Salesforce Files** (`ContentVersion`). It authenticates with the OAuth 2.0 `client_credentials` grant, runs SOSL search across file contents, and downloads matching `.pdf`, `.docx`, or `.md` files to pull relevant excerpts.
+`salesforce-agent` searches organizational ADRs and engineering policies stored in **Salesforce Files** (`ContentVersion`) using the OAuth 2.0 `client_credentials` flow and SOSL search, downloading matching `.pdf`, `.docx`, or `.md` files to extract relevant passages.
 
 #### Core Code (`salesforce-agent/app/salesforce_client.py`)
 ```python
@@ -683,7 +784,7 @@ def authenticate(self) -> dict:
     return resp.json()
 ```
 
-#### Deploy to Cloud Run and Connect to Root
+#### Deploy `salesforce-agent` to Cloud Run and Rewire `code-assistant`
 ```bash
 cd ~/agents/salesforce-agent
 
@@ -705,26 +806,42 @@ gcloud run services add-iam-policy-binding salesforce-agent \
 
 export SF_URL=$(gcloud run services describe salesforce-agent --region "${REGION}" --format='value(status.url)')
 export SALESFORCE_AGENT_URL="${SF_URL}/a2a/app/.well-known/agent-card.json"
+echo "export SALESFORCE_AGENT_URL='${SALESFORCE_AGENT_URL}'" >> ~/.bashrc
+
+# Test the standalone Salesforce specialist over A2A
+curl -sS "${SALESFORCE_AGENT_URL}" | python3 -m json.tool
+agents-cli run --url "${SF_URL}" --mode a2a "ADR-007"
 ```
 
-Put the new `SALESFORCE_AGENT_URL` into `~/agents/code-assistant/.env` and redeploy `code-assistant`.
+Update `SALESFORCE_AGENT_URL` in `~/agents/code-assistant/.env` and redeploy the root workflow so it includes Salesforce findings:
 
-**Verify It Works:**
 ```bash
-cd ~/agents/salesforce-agent
-agents-cli run --url "${SF_URL}" --mode a2a "ADR-007"
+cd ~/agents/code-assistant
+sed -i "s|^SALESFORCE_AGENT_URL=.*|SALESFORCE_AGENT_URL=${SALESFORCE_AGENT_URL}|" .env
+rm -rf .venv
+
+agents-cli deploy --project "${PROJECT_ID}" --no-confirm-project --no-wait \
+  --update-env-vars "$(grep -v '^#' .env | grep -v '^$' | grep -v '^GOOGLE_CLOUD_PROJECT' | paste -sd,)"
 ```
 
 ---
 
-### Phase 8: Add Persistent User Memory with Vertex AI Memory Bank
+### Phase 8: Enable Persistent User Memory with Vertex AI Memory Bank
 
-Out of the box, public A2A calls do not carry a user identity, so a downstream service assigns every chat a throwaway ID (`A2A_USER_{context_id}`). To let `salesforce-agent` remember an engineer's team and preferences across separate chats, three pieces work together:
-1. **Forward `user_id` from Root (`code-assistant/app/app_utils/a2a.py`):** `user_id_meta_provider` attaches `{"user_id": ctx.user_id}` to outgoing A2A request metadata.
-2. **Read `user_id` in the Specialist (`salesforce-agent/app/app_utils/a2a.py`):** `_user_scoped_request_converter` reads `request.metadata["user_id"]` and sets `run_request.user_id`.
-3. **Load and Save Memories (`salesforce-agent/app/agent.py`):** `PreloadMemoryTool()` pulls saved facts for that user at the start of each turn, and `generate_memories_callback` calls `await callback_context.add_session_to_memory()` after each turn finishes.
+Without user identity propagation, each unauthenticated A2A request gets a temporary conversation ID (`A2A_USER_{context_id}`) and forgets the user as soon as a chat ends. **Vertex AI Memory Bank** separates short term session messages from durable user facts across conversations through four components:
 
-#### Core Code (`salesforce-agent/app/app_utils/a2a.py` and `app/agent.py`)
+1. **Forward `user_id` from Root (`code-assistant/app/app_utils/a2a.py`):** `user_id_meta_provider` injects `{"user_id": ctx.user_id}` into outgoing A2A metadata.
+2. **Scope Incoming Requests to that User (`salesforce-agent/app/app_utils/a2a.py`):** `_user_scoped_request_converter` reads `request.metadata["user_id"]` and overrides `run_request.user_id`.
+3. **Select Memory Service (`salesforce-agent/app/app_utils/services.py`):** `get_memory_service()` switches from `InMemoryMemoryService` to `VertexAiMemoryBankService` whenever `MEMORY_BANK_ID` is configured.
+4. **Read and Save Facts (`salesforce-agent/app/agent.py` and `scripts/create_memory_bank.py`):** `PreloadMemoryTool()` loads stored facts before each turn, `generate_memories_callback` triggers asynchronous memory extraction after each turn, and `create_memory_bank.py` idempotently provisions the `salesforce-agent-memory` engine.
+
+#### Core Code
+```python
+# code-assistant/app/app_utils/a2a.py
+def user_id_meta_provider(ctx: InvocationContext, a2a_message) -> dict[str, str]:
+    return {"user_id": ctx.user_id}
+```
+
 ```python
 # salesforce-agent/app/app_utils/a2a.py
 def _user_scoped_request_converter(
@@ -753,7 +870,23 @@ root_agent = Agent(
 )
 ```
 
-#### Create the Memory Bank and Redeploy
+```python
+# salesforce-agent/scripts/create_memory_bank.py
+agent_engine = next(
+    (
+        engine
+        for engine in client.agent_engines.list()
+        if engine.api_resource.display_name == DISPLAY_NAME
+    ),
+    None,
+)
+if agent_engine is None:
+    agent_engine = client.agent_engines.create(
+        config={"display_name": DISPLAY_NAME}
+    )
+```
+
+#### Provision Memory Bank and Redeploy
 ```bash
 cd ~/agents/salesforce-agent
 
@@ -761,48 +894,49 @@ GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" \
 MEMORY_BANK_LOCATION="us-central1" \
 uv run python scripts/create_memory_bank.py
 
-# Add the returned MEMORY_BANK_ID and location to .env
+# Append the printed MEMORY_BANK_ID and regional location to .env
 cat << EOF >> .env
 MEMORY_BANK_ID=<MEMORY_BANK_ID>
 MEMORY_BANK_LOCATION=us-central1
 EOF
 
-# Redeploy salesforce-agent and restore public invoker access
+# Redeploy salesforce-agent and restore public Cloud Run invoker access
 agents-cli deploy --project "${PROJECT_ID}" --region "${REGION}" --no-confirm-project \
   --update-env-vars "$(grep -v '^#' .env | grep -v '^$' | grep -v '^GOOGLE_CLOUD_PROJECT' | paste -sd,)"
 
 gcloud run services add-iam-policy-binding salesforce-agent \
   --region="${REGION}" --member="allUsers" --role="roles/run.invoker"
 
-# Redeploy code-assistant so it forwards user_id in A2A metadata
+# Redeploy code-assistant so user_id_meta_provider is active in Agent Runtime
 cd ~/agents/code-assistant
 rm -rf .venv
 agents-cli deploy --project "${PROJECT_ID}" --no-confirm-project --no-wait \
   --update-env-vars "$(grep -v '^#' .env | grep -v '^$' | grep -v '^GOOGLE_CLOUD_PROJECT' | paste -sd,)"
 ```
 
-**What to check:**
-1. Open Gemini Enterprise and tell the agent: *"I'm on the Payments team and I only care about Spanner documents."*
-2. Give Memory Bank about 60 seconds to extract and store that fact in the background, then open a **new** chat thread and ask about architecture policies without mentioning Payments or Spanner.
-3. Verify the answer prioritizes Spanner docs for your team, and check the stored memory entries under **Google Cloud Console > Agent Platform > Memory Bank**.
+#### Verify Cross Conversation Recall and Console Entries
+1. In **Gemini Enterprise**, start a chat and state a lasting fact about yourself: *"I'm on the Payments team and I only care about Spanner documents."* (Memory Bank extracts durable facts about the user rather than storing routine error questions, and deduplicates repeated statements asynchronously in the background.)
+2. Wait about 60 seconds for background extraction, open a **new** conversation, and ask for architecture policies without repeating your team or Spanner preference.
+3. Confirm the response recalls your preference, and inspect the extracted memory scoped to your email under **Google Cloud Console > Agent Platform > Agents > Memory Bank > `salesforce-agent-memory` > Memories**.
 
 ---
 
 ## Lessons Learned and Troubleshooting
 
 ### Practical Takeaways
-- **Agent Cards Keep Services Loosely Coupled:** Whether a team writes their agent in ADK on Agent Runtime, LangGraph on Cloud Run, or ADK on GKE, the root workflow integrates with all of them the same way: one Agent Card URL and standard JSON-RPC messages.
-- **Always Pair Parallel Branches with `JoinNode`:** In ADK 2.0 `Workflow` graphs, wiring multiple parallel agents directly into a synthesizer causes the synthesizer to fire five separate times as each branch finishes. Placing a `JoinNode` in between acts as a barrier, while `after_agent_callback` copies each `RemoteA2aAgent` response into shared session state.
-- **Pass User Identity Explicitly Over A2A:** When a portal like Gemini Enterprise authenticates the user at the front door, forwarding `ctx.user_id` inside A2A metadata lets downstream services personalize responses with Vertex AI Memory Bank even across stateless HTTP calls.
+- **Agent Cards Keep Services Loosely Coupled:** Whether a team builds with ADK on Agent Runtime, LangGraph on Cloud Run, or ADK on GKE, the root workflow integrates with every peer through one Agent Card URL and standard `JSON-RPC` calls.
+- **Always Pair Parallel Branches with `JoinNode`:** In ADK 2.0 `Workflow` graphs, connecting parallel branches directly to a downstream agent triggers that downstream node five separate times. `JoinNode` acts as a synchronization barrier while `after_agent_callback` copies `RemoteA2aAgent` replies into shared session state.
+- **Pass User Identity Explicitly Over A2A:** Forwarding `ctx.user_id` inside A2A metadata allows downstream services like `salesforce-agent` to scope Vertex AI Memory Bank entries to the real authenticated user across stateless HTTP hops.
 
 ### Common Issues and Fixes
 | Symptom | Why It Happens | How to Fix It |
 | :--- | :--- | :--- |
-| **Root ADK agent fails to parse the `stackexchange-agent` card** | `a2a-sdk` 1.x puts endpoint details inside `supportedInterfaces`, while ADK's client parser still reads `0.3` fields. | Include both `1.0` and `0.3` `AgentInterface` entries on `AgentCard` and pass `enable_v0_3_compat=True` to `create_jsonrpc_routes`. |
+| **Root ADK agent fails to parse the `stackexchange-agent` card** | `a2a-sdk` 1.x puts endpoint details inside `supportedInterfaces`, while ADK's client parser reads `0.3` fields. | Include both `1.0` and `0.3` `AgentInterface` entries on `AgentCard` and pass `enable_v0_3_compat=True` to `create_jsonrpc_routes`. |
 | **`403 Permission Denied` calling `github-agent` or `code-manuals-datastore` after deployment** | Locally, `google.auth.default()` uses your personal credentials. On Agent Runtime, it runs as `service-<PROJECT_NUMBER>@gcp-sa-aiplatform-re.iam.gserviceaccount.com`. | Create the Vertex AI service identity (`gcloud beta services identity create --service=aiplatform.googleapis.com`) and grant it `roles/aiplatform.user` and `roles/discoveryengine.viewer`. |
 | **`service account info is missing 'email' field` during `agents-cli deploy`** | Python SDKs use Application Default Credentials (ADC), which expire independently of `gcloud auth login`. | Run `gcloud auth application-default login` and run the deploy command again. |
 | **Agent Runtime packaging fails on `.venv/bin/python`** | Running `agents-cli install` or `playground` creates a local `.venv` containing symlinks to Python binaries outside the project folder. | Delete `.venv` (`rm -rf .venv`) before running `agents-cli deploy`. |
 | **`404 Not Found` when calling Skill Registry or Memory Bank** | Gemini models work on the `global` endpoint (`GOOGLE_CLOUD_LOCATION=global`), but Skill Registry and Memory Bank only exist in regional endpoints. | Set `SKILL_REGISTRY_LOCATION=us-central1` and `MEMORY_BANK_LOCATION=us-central1` alongside `GOOGLE_CLOUD_LOCATION=global`. |
 | **Cloud Run returns `403 Forbidden` after redeploying `salesforce-agent`** | Running `agents-cli deploy` reapplies Terraform settings and removes manual `allUsers` IAM bindings. | Run `gcloud run services add-iam-policy-binding salesforce-agent --region=${REGION} --member=allUsers --role=roles/run.invoker` after each deploy. |
-| **First GKE deploy fails with `Unauthorized` on Kubernetes resources** | When Terraform finishes creating a brand new GKE Autopilot cluster, cluster credentials can take a moment to settle. | Run `agents-cli deploy` a second time; Terraform picks up the existing cluster from state and finishes creating the Kubernetes resources. |
-| **`VECTOR_SEARCH` in `bq-agent` returns empty or irrelevant bugs** | Either the query embedding model/dimensions do not match the table vectors, or `bq-agent-app` is missing BigQuery IAM roles. | Use `text-embedding-004` (768 dimensions) in `us-central1`, and grant `roles/bigquery.jobUser` plus `roles/bigquery.dataViewer` to `bq-agent-app@<YOUR_PROJECT_ID>.iam.gserviceaccount.com`. |
+| **First GKE deploy fails with `Unauthorized` on Kubernetes resources** | Newly created GKE Autopilot cluster credentials can take a moment to settle in kubeconfig. | Run `agents-cli deploy` a second time; Terraform reuses the cluster from state and completes the Kubernetes resources. |
+| **`VECTOR_SEARCH` in `bq-agent` returns empty or irrelevant bugs** | Query embeddings used a different model/dimension than stored table vectors, or `bq-agent-app` lacks BigQuery IAM roles or `roles/iam.workloadIdentityUser`. | Embed queries with `text-embedding-004` (768 dims) in `us-central1`, and verify `roles/bigquery.jobUser`, `roles/bigquery.dataViewer`, and Workload Identity binding on `bq-agent-app@<YOUR_PROJECT_ID>.iam.gserviceaccount.com`. |
+| **Gemini Enterprise publish fails with quota or app error** | The `enterprise-app` engine was created via REST API rather than the Cloud Console UI, skipping initial tenant quota setup. | Create `enterprise-app` through the Gemini Enterprise UI in Google Cloud Console and configure Google Identity under **Settings > Authentication**. |
