@@ -1,0 +1,46 @@
+{
+  "eval_cases": [
+    {
+      "eval_case_id": "gke_port_mismatch_crashloop",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "A newly deployed Kubernetes pod enters CrashLoopBackOff because health probes fail even though uvicorn starts without errors."
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "Relevant past incidents include BUG-1007 (Kubernetes pod CrashLoopBackOff: container port mismatch) and BUG-1048 (Rollout stuck: readiness probe path is wrong). Align the container listening port/host (0.0.0.0) and probe port/path with the Kubernetes manifest."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eval_case_id": "unrelated_fortran_mpi_error",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "gfortran OpenMPI Fortran-90 stencil kernel segfaults in MPI_Alltoallv on InfiniBand RDMA."
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "No similar bugs or past incidents matching a Fortran OpenMPI/InfiniBand segfault were found in the internal bug database."
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

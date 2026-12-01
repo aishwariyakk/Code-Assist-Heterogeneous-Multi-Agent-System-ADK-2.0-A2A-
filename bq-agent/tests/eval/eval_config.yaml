@@ -1,0 +1,42 @@
+metrics_to_run:
+  - custom_response_quality
+  - multi_turn_task_success
+  - multi_turn_tool_use_quality
+  - grounded_bug_citations
+
+thresholds:
+  custom_response_quality: 4.0
+  multi_turn_task_success: 0.8
+  multi_turn_tool_use_quality: 0.8
+  grounded_bug_citations: 1.0
+
+custom_metrics:
+  # Default: local LLM-as-judge (see response_quality.py). Runs in-process via
+  # google-genai on Gemini platform (ADC) or Google AI Studio (GEMINI_API_KEY).
+  - name: custom_response_quality
+    custom_function_file: response_quality.py
+  - name: grounded_bug_citations
+    custom_function: |
+      import json
+      import re
+
+      def evaluate(instance):
+          agent_data = instance.get("agent_data") or {}
+          trace_str = json.dumps(agent_data)
+          called_tool = "find_similar_bugs" in trace_str
+
+          resp_obj = instance.get("response") or {}
+          resp_text = json.dumps(resp_obj)
+          cited_ids = set(re.findall(r"BUG-\d+", resp_text))
+          retrieved_ids = set(re.findall(r"BUG-\d+", trace_str))
+
+          # Every BUG-xxxx cited in final response must appear in tool trace
+          ungrounded = cited_ids - retrieved_ids
+          ok = called_tool and not ungrounded
+          return {
+              "score": 1.0 if ok else 0.0,
+              "explanation": (
+                  f"called_tool={called_tool}, cited={sorted(cited_ids)}, "
+                  f"ungrounded={sorted(ungrounded)}"
+              ),
+          }

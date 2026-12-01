@@ -1,0 +1,67 @@
+{
+  "eval_cases": [
+    {
+      "eval_case_id": "fastapi_startup_500",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "FastAPI returns a 500 on startup after a dependency bump."
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "This matches BUG-1001 (FastAPI service returns 500 on startup after dependency bump), caused by upgrading pydantic from v1 to v2 where response models using v1 Config fail to build with PydanticUserError. Resolution: migrate models to Pydantic v2 (replace class Config with model_config = ConfigDict(...), run bump-pydantic, call model_rebuild() for forward references, and pin pydantic>=2.5)."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eval_case_id": "postgres_connection_exhaustion",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Our backend intermittently fails with PostgreSQL error 'FATAL: sorry, too many clients already'."
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "This matches BUG-1004 (Postgres 'too many connections' from connection pool exhaustion). Resolution: reuse a bounded application connection pool instead of opening per-request connections, cap pool size across replicas below max_connections, and place PgBouncer in front of PostgreSQL."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eval_case_id": "unrelated_ios_swiftui_bug",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Our iOS SwiftUI app crashes with EXC_BAD_ACCESS inside NavigationStack when popping a sheet on watchOS 11."
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "No matching past incidents for an iOS/watchOS SwiftUI NavigationStack EXC_BAD_ACCESS crash were found in the internal bug database."
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

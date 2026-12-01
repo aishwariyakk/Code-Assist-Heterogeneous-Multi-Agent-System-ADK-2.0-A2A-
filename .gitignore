@@ -1,0 +1,80 @@
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Credentials, certificates & service account keys
+*.pem
+*.key
+*.p12
+*.pfx
+*-key.json
+*credentials*.json
+*service-account*.json
+*secret*.json
+adc.json
+application_default_credentials.json
+
+# Python bytecode & build artifacts
+__pycache__/
+*.py[cod]
+*.pyc
+*$py.class
+*.so
+build/
+dist/
+**/dist/
+*.egg-info/
+.eggs/
+wheels/
+
+# Virtual environments
+.venv/
+.venv*/
+venv/
+env/
+ENV/
+
+# Testing, linting & type-checking caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ty/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Google Agents CLI & ADK runtime state
+.adk/
+.google-agents-cli/
+.agents-cli-scripts/
+.agents-cli-original/
+deployment_metadata.json
+deployment_metadata.json.lock
+**/artifacts/
+.saved_chats
+.persist_vector_store
+
+# Terraform state & local provider caches
+**/.terraform/
+**/.terraform.*
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+my_env.tfvars
+*.auto.tfvars
+
+# Logs & temporary files
+*.log
+tmp/
+tmp*
+
+# IDE & OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
